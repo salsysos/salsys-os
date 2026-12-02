@@ -66,7 +66,7 @@ export function understand(input: EngineInput): Understanding {
   return {
     topics: topics.length ? topics : (/\b(interested|details|info|information|tell me more)\b/.test(m) ? ["interested"] : []),
     risk, courseId: course?.id ?? null, courseFrom: course ? (fromMessage ? "message" : "lead") : null, place,
-    tooLong: m.length > 220, foreign: letters.length > 0 && latin / letters.length < 0.8,
+    tooLong: m.length > 140, foreign: letters.length > 0 && latin / letters.length < 0.8,
   };
 }
 
@@ -101,6 +101,7 @@ export function decide(input: EngineInput): Decision {
   if (!u.topics.length) return no("no clear question");
   if (u.risk) return no(`needs a person (${u.risk})`);
   if (u.tooLong) return no("long message");
+  if (/\b(my (son|daughter|kids?|child|children|husband|wife|mother|friend)|i work|working|job|next (week|month)|travel\w*|visa|age|years? old|beginner|never done|health|back pain|knee)\b/.test(lower(input.message))) return no("personal situation: Claude writes this");
   if (u.foreign) return no("not in English");
   const main = u.topics.filter((t) => t !== "interested");
   const topic: Topic = main.includes("fee") ? "fee" : (main[0] ?? "interested");
@@ -134,7 +135,7 @@ export function decide(input: EngineInput): Decision {
     if (!place) return no("place not known (several locations)");
     if (input.lead.market === "unknown") {
       return { answer: true, topic, u, facts: ["fee rule: market unknown"],
-        text: `Namaste 🙏 The fees and dates for the ${decided.short} are on the decided page.${tail}\nCould you share your WhatsApp number? I'll send you the fee details and brochure there.` };
+        text: `Namaste 🙏 The fees and dates for the ${decided.short} are on the course page.${tail}\nCould you share your WhatsApp number? I'll send you the fee details and brochure there.` };
     }
     const cur = input.lead.market === "india" ? "INR" : "USD";
     const price = input.prices.find((p) => p.courseId === decided.id && p.place === place && p.currency === cur && !p.variant);
@@ -154,6 +155,7 @@ export function decide(input: EngineInput): Decision {
   }
   if (topic === "dates") {
     if (/\b(timings?|time|schedule|daily routine|what time)\b/.test(lower(input.message))) return no("class timings not saved");
+    if (/\b(how long|duration|how many (days|weeks|hours)|days long)\b/.test(lower(input.message))) return no("course length not saved");
     if (!batches.length) return no("no upcoming batch saved");
     if (!place && !decided.online && new Set(decided.batches.map((b) => b.place)).size > 1) {
       const byPlace = [...new Set(decided.batches.map((b) => b.place))].map((p) => { const b = nextBatches(decided, p, input.now, 1)[0]; return b ? `${p}: ${day(b.start)}` : null; }).filter(Boolean);
@@ -193,7 +195,7 @@ export function decide(input: EngineInput): Decision {
   }
   if (topic === "register") {
     if (!batches.length) return no("no upcoming batch saved");
-    return { answer: true, topic, u, facts: [`batch: ${batches[0].start}`], text: `Namaste 🙏 Happy to help you join the ${decided.short}! ${dateLine} Please share your full name, email and WhatsApp number, and our team will send you the registration details.` };
+    return { answer: true, topic, u, facts: [`batch: ${batches[0].start}`], text: `Namaste 🙏 Happy to help you join the ${decided.short}! ${dateLine} Our admissions team shares the registration and payment details. Could you share your WhatsApp number so they can reach you?` };
   }
   return no("general interest: Claude writes this");
 }

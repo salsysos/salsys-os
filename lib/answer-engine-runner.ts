@@ -9,10 +9,10 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 
 import { decide, type Market } from "./answer-engine";
 import { buildCourseFacts, mainPlace, parseIncludes, parsePriceBook, type BatchRow, type CourseRow } from "./answer-engine-facts";
-import { feeMarketFor } from "./fee-market";
+import { feeMarketFor, feeRule } from "./fee-market";
 import { normalizeCountry } from "./home-command-center";
 
-export const ENGINE_VERSION = "v1.1";
+export const ENGINE_VERSION = "v1.2";
 const MAX_MESSAGES = 200;
 const MAX_VERDICTS = 15;
 
@@ -29,7 +29,9 @@ async function orgFacts(admin: SupabaseClient, org: string) {
   ]);
   const courseRows = (courses.data ?? []) as CourseRow[];
   const feeText = ((docs.data ?? []) as Array<{ title: string; content: string }>).find((d) => /INDIA\s*\(INR\)|INTERNATIONAL\s*\(USD\)/i.test(d.content))?.content ?? "";
+  const links = new Map(courseRows.map((c) => [c.id, typeof c.metadata?.website_url === "string" ? c.metadata.website_url : null]));
   return {
+    link: (id: string) => links.get(id) ?? null,
     courses: buildCourseFacts(courseRows, (batches.data ?? []) as BatchRow[], parseIncludes(feeText, courseRows)),
     prices: feeText ? parsePriceBook(feeText, courseRows) : [],
     defaultPlace: mainPlace(courseRows),
@@ -72,20 +74,25 @@ async function claudeVerdict(message: string, draft: string, facts: string): Pro
 
 export async function runAnswerEngineShadow(admin: SupabaseClient, now = new Date()): Promise<Summary> {
   const s: Summary = { orgs: 0, looked: 0, recorded: 0, answered: 0, verdicts: 0, linked: 0, errors: [] };
-  const since = new Date(now.getTime() - 6 * 3_600_000).toISOString();
-
-  // 1. New incoming text messages without a run yet.
-  const { data: msgData, error: msgError } = await admin.from("messages")
-    .select("id, organization_id, lead_id, conversation_id, body, created_at, received_at")
-    .eq("direction", "inbound").gte("created_at", since).order("created_at", { ascending: true }).limit(MAX_MESSAGES);
-  if (msgError) { s.errors.push(msgError.message); return s; }
-  const msgs = ((msgData ?? []) as MsgRow[]).filter((m) => m.body && m.body.trim() && !/^\[(non-text|instagram historical)/i.test(m.body.trim())
-    && Date.parse(m.received_at ?? m.created_at) >= Date.parse(since));
-  s.looked = msgs.length;
-  if (msgs.length) {
-    const { data: done } = await admin.from("answer_engine_runs").select("inbound_message_id").eq("engine_version", ENGINE_VERSION).in("inbound_message_id", msgs.map((m) => m.id));
-    const seen = new Set(((done ?? []) as Array<{ inbound_message_id: string }>).map((r) => r.inbound_message_id));
-    const todo = msgs.filter((m) => !seen.has(m.id));
+  // A new engine version is measured on the last 7 days of messages, a page at a time.
+  const since = new Date(now.getTime() - 7 * 86_400_000).toISOString();
+  const todo: MsgRow[] = [];
+  for (let page = 0; page < 30 && todo.length < MAX_MESSAGES; page += 1) {
+    const { data: msgData, error: msgError } = await admin.from("messages")
+      .select("id, organization_id, lead_id, conversation_id, body, created_at, received_at")
+      .eq("direction", "inbound").gte("created_at", since).order("created_at", { ascending: false }).range(page * 150, page * 150 + 149);
+    if (msgError) { s.errors.push(msgError.message); return s; }
+    const batch = ((msgData ?? []) as MsgRow[]).filter((m) => m.body && m.body.trim() && !/^\[(non-text|instagram historical)/i.test(m.body.trim())
+      && Date.parse(m.received_at ?? m.created_at) >= Date.parse(since));
+    s.looked += batch.length;
+    if (batch.length) {
+      const { data: done } = await admin.from("answer_engine_runs").select("inbound_message_id").eq("engine_version", ENGINE_VERSION).in("inbound_message_id", batch.map((m) => m.id));
+      const seen = new Set(((done ?? []) as Array<{ inbound_message_id: string }>).map((r) => r.inbound_message_id));
+      todo.push(...batch.filter((m) => !seen.has(m.id)).slice(0, MAX_MESSAGES - todo.length));
+    }
+    if ((msgData ?? []).length < 150) break;
+  }
+  {
     const byOrg = new Map<string, MsgRow[]>();
     for (const m of todo) byOrg.set(m.organization_id, [...(byOrg.get(m.organization_id) ?? []), m]);
     for (const [org, list] of byOrg) {
@@ -102,7 +109,7 @@ export async function runAnswerEngineShadow(admin: SupabaseClient, now = new Dat
           const market = marketFor(lead);
           const d = decide({ message: m.body!, now: Date.parse(m.received_at ?? m.created_at),
             lead: { courseId: lead?.interested_course_id ?? null, preferredPlace: lead?.preferred_location ?? null, market },
-            courses: facts.courses, prices: facts.prices, defaultPlace: facts.defaultPlace });
+            courses: facts.courses, prices: facts.prices, defaultPlace: facts.defaultPlace, link: facts.link });
           const topic = d.answer ? d.topic : (d.u.topics.find((t) => t !== "interested") ?? d.u.topics[0] ?? null);
           return {
             organization_id: org, lead_id: m.lead_id, inbound_message_id: m.id, engine_version: ENGINE_VERSION,
@@ -127,13 +134,22 @@ export async function runAnswerEngineShadow(admin: SupabaseClient, now = new Dat
   const factCache = new Map<string, Awaited<ReturnType<typeof orgFacts>>>();
   for (const r of (pending ?? []) as Array<{ id: string; organization_id: string; inbound_message_id: string; draft: string; facts: string[]; course_id: string | null; market: string | null }>) {
     try {
-      const { data: msg } = await admin.from("messages").select("body").eq("id", r.inbound_message_id).maybeSingle();
+      const { data: msg } = await admin.from("messages").select("body, created_at").eq("id", r.inbound_message_id).maybeSingle();
       if (!factCache.has(r.organization_id)) factCache.set(r.organization_id, await orgFacts(admin, r.organization_id));
       const f = factCache.get(r.organization_id)!;
       const course = f.courses.find((c) => c.id === r.course_id);
       const factText = JSON.stringify({
         market: r.market, course: course ? { name: course.name, online: course.online, nextBatches: course.batches.slice(0, 6), includes: course.includes, certificate: course.certificate } : null,
-        prices: f.prices.filter((p) => p.courseId === r.course_id), rules: ["one fee only: INR in India, USD abroad", "early-bird fee only for online courses, valid 3 days, ending no later than 24h before the batch", "2-instalment option exists", "no payment links, no extra discounts"], usedFacts: r.facts,
+        prices: f.prices.filter((p) => p.courseId === r.course_id), courseLink: r.course_id ? f.link(r.course_id) : null,
+        askedOn: String((msg as { created_at?: string } | null)?.created_at ?? new Date().toISOString()).slice(0, 10),
+        rules: [
+          // The school's own fee rule, exactly as the drafting AI gets it.
+          feeRule((r.market ?? "unknown") as "india" | "international" | "unknown"),
+          "Early-bird fee only for online courses: valid 3 days from the day the customer asked, ending no later than 24 hours before the batch starts; always say the end date.",
+          "A 2-instalment payment option exists.",
+          "Registration (approved knowledge): the admissions team shares the registration and payment details; asking for a WhatsApp number so the team can reach the customer is allowed.",
+          "No payment links, no extra discounts.",
+        ], usedFacts: r.facts,
       });
       const v = await claudeVerdict(String((msg as { body?: string } | null)?.body ?? ""), r.draft, factText);
       if (!v) continue;

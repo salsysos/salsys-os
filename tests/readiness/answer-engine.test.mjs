@@ -88,3 +88,13 @@ test('says only what the saved facts support (Claude check, 26 Nov)', () => {
   assert.match(ask('Is it offline?', { courseId: 'y200' }).text, /in-person course in Mysore and Kerala and Bengaluru\./);
   assert.equal(ask('Can you share the detailed schedule and timings?', { courseId: 'face' }).reason, 'class timings not saved');
 });
+
+test('v1.2: first week of shadow checks', () => {
+  const unknown = ask('What is the course fee?', { courseId: 'y200', market: 'unknown' });
+  assert.match(unknown.text, /are on the course page\./);
+  assert.doesNotMatch(unknown.text, /decided/);
+  assert.match(ask('How do I register?', { courseId: 'face' }).text, /Our admissions team shares the registration and payment details\. Could you share your WhatsApp number/);
+  assert.equal(ask('Can my 2 kids join? what is the fee', { courseId: 'face' }).reason, 'personal situation: Claude writes this');
+  assert.equal(ask('How long is the course? when does it start', { courseId: 'face' }).reason, 'course length not saved');
+  assert.equal(ask('What is the fee for kids yoga ttc', {}).reason, 'course not known');
+});
